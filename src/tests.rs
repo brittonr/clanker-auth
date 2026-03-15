@@ -7,10 +7,11 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::Cap;
+use crate::Credential;
 use crate::TokenBuilder;
 use crate::TokenVerifier;
+use crate::constants::MAX_DELEGATION_DEPTH;
 use crate::error::AuthError;
-use crate::token::Audience;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 enum TestCap {
@@ -320,4 +321,311 @@ fn verify_with_chain() {
 
     // With explicit chain — works
     verifier.verify_with_chain(&child, &[root], None).unwrap();
+}
+
+// ── Credential tests ────────────────────────────────────────────────────────
+
+#[test]
+fn credential_encode_decode_roundtrip() {
+    let sk = SecretKey::from([30u8; 32]);
+    let token = TokenBuilder::<TestCap>::new(sk)
+        .with_capability(TestCap::Read)
+        .with_lifetime(Duration::from_secs(3600))
+        .build()
+        .unwrap();
+
+    let cred = Credential::from_root(token);
+    let bytes = cred.encode().unwrap();
+    let decoded = Credential::<TestCap>::decode(&bytes).unwrap();
+
+    assert_eq!(decoded.token.issuer, cred.token.issuer);
+    assert_eq!(decoded.token.capabilities, vec![TestCap::Read]);
+    assert!(decoded.proofs.is_empty());
+}
+
+#[test]
+fn credential_base64_roundtrip() {
+    let sk = SecretKey::from([31u8; 32]);
+    let token = TokenBuilder::<TestCap>::new(sk)
+        .with_capability(TestCap::Write)
+        .build()
+        .unwrap();
+
+    let cred = Credential::from_root(token);
+    let b64 = cred.to_base64().unwrap();
+    let decoded = Credential::<TestCap>::from_base64(&b64).unwrap();
+
+    assert_eq!(decoded.token.capabilities, vec![TestCap::Write]);
+}
+
+#[test]
+fn credential_two_level_delegation() {
+    let root_sk = SecretKey::from([32u8; 32]);
+    let root_pk = root_sk.public();
+    let child_sk = SecretKey::from([33u8; 32]);
+    let child_pk = child_sk.public();
+    let presenter_pk = SecretKey::from([34u8; 32]).public();
+
+    let root_token = TokenBuilder::<TestCap>::new(root_sk)
+        .for_key(child_pk)
+        .with_capability(TestCap::Admin)
+        .with_capability(TestCap::Delegate)
+        .with_lifetime(Duration::from_secs(3600))
+        .build()
+        .unwrap();
+
+    let root_cred = Credential::from_root(root_token);
+    let child_cred = root_cred
+        .delegate(
+            &child_sk,
+            presenter_pk,
+            vec![TestCap::Read],
+            Duration::from_secs(1800),
+        )
+        .unwrap();
+
+    assert_eq!(child_cred.proofs.len(), 1);
+    assert_eq!(child_cred.token.delegation_depth, 1);
+    assert!(child_cred.verify(&[root_pk], Some(&presenter_pk)).is_ok());
+}
+
+#[test]
+fn credential_three_level_delegation() {
+    let root_sk = SecretKey::from([35u8; 32]);
+    let root_pk = root_sk.public();
+    let mid_sk = SecretKey::from([36u8; 32]);
+    let mid_pk = mid_sk.public();
+    let leaf_sk = SecretKey::from([37u8; 32]);
+    let leaf_pk = leaf_sk.public();
+    let presenter_pk = SecretKey::from([38u8; 32]).public();
+
+    let root_token = TokenBuilder::<TestCap>::new(root_sk)
+        .for_key(mid_pk)
+        .with_capability(TestCap::Admin)
+        .with_capability(TestCap::Delegate)
+        .with_lifetime(Duration::from_secs(3600))
+        .build()
+        .unwrap();
+
+    let root_cred = Credential::from_root(root_token);
+
+    let mid_cred = root_cred
+        .delegate(
+            &mid_sk,
+            leaf_pk,
+            vec![TestCap::Read, TestCap::Delegate],
+            Duration::from_secs(1800),
+        )
+        .unwrap();
+
+    let leaf_cred = mid_cred
+        .delegate(
+            &leaf_sk,
+            presenter_pk,
+            vec![TestCap::Read],
+            Duration::from_secs(900),
+        )
+        .unwrap();
+
+    assert_eq!(leaf_cred.proofs.len(), 2);
+    assert_eq!(leaf_cred.token.delegation_depth, 2);
+    assert!(leaf_cred.verify(&[root_pk], Some(&presenter_pk)).is_ok());
+}
+
+#[test]
+fn credential_broken_chain_rejected() {
+    let root_sk = SecretKey::from([39u8; 32]);
+    let root_pk = root_sk.public();
+    let child_sk = SecretKey::from([40u8; 32]);
+    let child_pk = child_sk.public();
+
+    let root_token = TokenBuilder::<TestCap>::new(root_sk)
+        .for_key(child_pk)
+        .with_capability(TestCap::Admin)
+        .with_capability(TestCap::Delegate)
+        .with_lifetime(Duration::from_secs(3600))
+        .build()
+        .unwrap();
+
+    // Build a child delegated from root
+    let child_token = TokenBuilder::<TestCap>::new(child_sk)
+        .with_capability(TestCap::Read)
+        .delegated_from(root_token)
+        .build()
+        .unwrap();
+
+    // Stick an unrelated token in the proof chain instead of the real parent
+    let unrelated_sk = SecretKey::from([41u8; 32]);
+    let unrelated_token = TokenBuilder::<TestCap>::new(unrelated_sk)
+        .with_capability(TestCap::Write)
+        .with_lifetime(Duration::from_secs(3600))
+        .build()
+        .unwrap();
+
+    let broken_cred = Credential {
+        token: child_token,
+        proofs: vec![unrelated_token],
+    };
+
+    // Proof hash won't match — verification fails
+    assert!(broken_cred.verify(&[root_pk], None).is_err());
+}
+
+#[test]
+fn credential_max_depth_enforced() {
+    let keys: Vec<SecretKey> = (0..=(MAX_DELEGATION_DEPTH + 2))
+        .map(|i| SecretKey::from([50 + i; 32]))
+        .collect();
+
+    let root_token = TokenBuilder::<TestCap>::new(keys[0].clone())
+        .for_key(keys[1].public())
+        .with_capability(TestCap::Admin)
+        .with_capability(TestCap::Delegate)
+        .with_lifetime(Duration::from_secs(86400))
+        .build()
+        .unwrap();
+
+    let mut cred = Credential::from_root(root_token);
+
+    // Delegate MAX_DELEGATION_DEPTH times (depth 1..=MAX)
+    for i in 1..=MAX_DELEGATION_DEPTH {
+        let audience = keys[(i + 1) as usize].public();
+        cred = cred
+            .delegate(
+                &keys[i as usize],
+                audience,
+                vec![TestCap::Admin, TestCap::Delegate],
+                Duration::from_secs(3600),
+            )
+            .unwrap();
+    }
+
+    assert_eq!(cred.token.delegation_depth, MAX_DELEGATION_DEPTH);
+    assert_eq!(cred.proofs.len(), MAX_DELEGATION_DEPTH as usize);
+
+    // Verify the full chain
+    let presenter = keys[(MAX_DELEGATION_DEPTH + 1) as usize].public();
+    assert!(cred.verify(&[keys[0].public()], Some(&presenter)).is_ok());
+
+    // One more delegation exceeds max depth
+    let extra = keys[(MAX_DELEGATION_DEPTH + 2) as usize].public();
+    let result = cred.delegate(
+        &keys[(MAX_DELEGATION_DEPTH + 1) as usize],
+        extra,
+        vec![TestCap::Read],
+        Duration::from_secs(600),
+    );
+    assert!(matches!(result, Err(AuthError::DelegationTooDeep { .. })));
+}
+
+#[test]
+fn credential_escalation_rejected() {
+    let root_sk = SecretKey::from([60u8; 32]);
+    let child_sk = SecretKey::from([61u8; 32]);
+    let child_pk = child_sk.public();
+
+    // Root grants only Read
+    let root_token = TokenBuilder::<TestCap>::new(root_sk)
+        .for_key(child_pk)
+        .with_capability(TestCap::Read)
+        .with_capability(TestCap::Delegate)
+        .with_lifetime(Duration::from_secs(3600))
+        .build()
+        .unwrap();
+
+    let root_cred = Credential::from_root(root_token);
+
+    // Child tries to delegate Write (escalation)
+    let grandchild_pk = SecretKey::from([62u8; 32]).public();
+    let result = root_cred.delegate(
+        &child_sk,
+        grandchild_pk,
+        vec![TestCap::Write],
+        Duration::from_secs(1800),
+    );
+    assert!(matches!(result, Err(AuthError::CapabilityEscalation { .. })));
+}
+
+// ── Facts tests ─────────────────────────────────────────────────────────────
+
+#[test]
+fn facts_roundtrip() {
+    let sk = SecretKey::from([70u8; 32]);
+    let token = TokenBuilder::<TestCap>::new(sk)
+        .with_capability(TestCap::Read)
+        .with_fact("model", b"claude-sonnet".to_vec())
+        .with_fact("region", b"us-east".to_vec())
+        .with_lifetime(Duration::from_secs(3600))
+        .build()
+        .unwrap();
+
+    assert_eq!(token.facts.len(), 2);
+    assert_eq!(token.facts[0].0, "model");
+    assert_eq!(token.facts[0].1, b"claude-sonnet");
+    assert_eq!(token.facts[1].0, "region");
+
+    let verifier = TokenVerifier::<TestCap>::new();
+    verifier.verify(&token, None).unwrap();
+
+    // Roundtrip through base64
+    let b64 = token.to_base64().unwrap();
+    let decoded = crate::CapabilityToken::<TestCap>::from_base64(&b64).unwrap();
+    assert_eq!(decoded.facts.len(), 2);
+    assert_eq!(decoded.facts[0].0, "model");
+}
+
+#[test]
+fn facts_empty_backward_compat() {
+    let sk = SecretKey::from([71u8; 32]);
+
+    // Token without facts
+    let token = TokenBuilder::<TestCap>::new(sk)
+        .with_capability(TestCap::Read)
+        .build()
+        .unwrap();
+
+    assert!(token.facts.is_empty());
+
+    let verifier = TokenVerifier::<TestCap>::new();
+    verifier.verify(&token, None).unwrap();
+}
+
+#[test]
+fn facts_in_credential() {
+    let root_sk = SecretKey::from([72u8; 32]);
+    let root_pk = root_sk.public();
+
+    let token = TokenBuilder::<TestCap>::new(root_sk)
+        .with_capability(TestCap::Read)
+        .with_fact("audit_id", b"session-42".to_vec())
+        .with_lifetime(Duration::from_secs(3600))
+        .build()
+        .unwrap();
+
+    let cred = Credential::from_root(token);
+    let b64 = cred.to_base64().unwrap();
+    let decoded = Credential::<TestCap>::from_base64(&b64).unwrap();
+
+    assert_eq!(decoded.token.facts.len(), 1);
+    assert_eq!(decoded.token.facts[0].0, "audit_id");
+    assert!(decoded.verify(&[root_pk], None).is_ok());
+}
+
+#[test]
+fn facts_tampered_signature_invalid() {
+    let sk = SecretKey::from([73u8; 32]);
+    let mut token = TokenBuilder::<TestCap>::new(sk)
+        .with_capability(TestCap::Read)
+        .with_fact("model", b"claude".to_vec())
+        .build()
+        .unwrap();
+
+    // Tamper with facts after signing
+    token.facts.push(("injected".into(), b"evil".to_vec()));
+
+    let verifier = TokenVerifier::<TestCap>::new();
+    assert!(matches!(
+        verifier.verify(&token, None),
+        Err(AuthError::InvalidSignature)
+    ));
 }

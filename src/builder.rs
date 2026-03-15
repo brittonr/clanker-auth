@@ -22,6 +22,7 @@ pub struct TokenBuilder<C: Cap> {
     lifetime: Duration,
     nonce: Option<[u8; 16]>,
     parent: Option<CapabilityToken<C>>,
+    facts: Vec<(String, Vec<u8>)>,
 }
 
 impl<C: Cap> TokenBuilder<C> {
@@ -34,6 +35,7 @@ impl<C: Cap> TokenBuilder<C> {
             lifetime: Duration::from_secs(3600),
             nonce: None,
             parent: None,
+            facts: Vec::new(),
         }
     }
 
@@ -87,6 +89,21 @@ impl<C: Cap> TokenBuilder<C> {
         self
     }
 
+    /// Add a single fact (key-value metadata).
+    ///
+    /// Facts are informational claims that don't affect authorization.
+    /// Use for audit context, model preferences, or other metadata.
+    pub fn with_fact(mut self, key: impl Into<String>, value: impl Into<Vec<u8>>) -> Self {
+        self.facts.push((key.into(), value.into()));
+        self
+    }
+
+    /// Add multiple facts.
+    pub fn with_facts(mut self, facts: Vec<(String, Vec<u8>)>) -> Self {
+        self.facts = facts;
+        self
+    }
+
     /// Build and sign the token.
     pub fn build(self) -> Result<CapabilityToken<C>, AuthError> {
         if self.capabilities.len() > MAX_CAPABILITIES_PER_TOKEN as usize {
@@ -134,6 +151,7 @@ impl<C: Cap> TokenBuilder<C> {
             self.nonce,
             self.parent.as_ref().map(|p| p.hash()).transpose()?,
             delegation_depth,
+            self.facts,
             [0u8; 64],
         );
 
@@ -171,6 +189,12 @@ pub fn bytes_to_sign<C: Cap>(token: &CapabilityToken<C>) -> Vec<u8> {
     }
 
     bytes.push(token.delegation_depth);
+
+    // Include facts in signature to prevent tampering
+    if !token.facts.is_empty() {
+        let facts_bytes = postcard::to_allocvec(&token.facts).expect("facts must be serializable");
+        bytes.extend_from_slice(&facts_bytes);
+    }
 
     assert!(bytes.len() > 33 + 16);
 

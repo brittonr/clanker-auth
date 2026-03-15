@@ -31,6 +31,7 @@
 
 mod builder;
 pub mod constants;
+mod credential;
 mod error;
 mod token;
 pub mod utils;
@@ -38,6 +39,8 @@ mod verifier;
 
 pub use builder::TokenBuilder;
 pub use builder::bytes_to_sign;
+pub use credential::Credential;
+pub use credential::MAX_CREDENTIAL_SIZE;
 pub use error::AuthError;
 pub use token::Audience;
 pub use token::CapabilityToken;
