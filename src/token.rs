@@ -39,13 +39,6 @@ pub struct CapabilityToken<C: Cap> {
     pub proof: Option<[u8; 32]>,
     #[serde(default)]
     pub delegation_depth: u8,
-    /// Arbitrary key-value metadata (UCAN "facts").
-    ///
-    /// Facts carry informational claims that don't affect authorization.
-    /// `#[serde(default)]` ensures backward-compatible deserialization
-    /// of tokens created before this field existed.
-    #[serde(default)]
-    pub facts: Vec<(String, Vec<u8>)>,
     #[serde(with = "signature_serde")]
     pub signature: [u8; 64],
     #[serde(skip)]
@@ -65,7 +58,6 @@ impl<C: Cap> CapabilityToken<C> {
         nonce: Option<[u8; 16]>,
         proof: Option<[u8; 32]>,
         delegation_depth: u8,
-        facts: Vec<(String, Vec<u8>)>,
         signature: [u8; 64],
     ) -> Self {
         Self {
@@ -78,7 +70,6 @@ impl<C: Cap> CapabilityToken<C> {
             nonce,
             proof,
             delegation_depth,
-            facts,
             signature,
             _marker: PhantomData,
         }
