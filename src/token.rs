@@ -1,13 +1,12 @@
 //! Capability token structure and encoding.
-//!
-//! Tokens are self-contained and can be verified offline using only
-//! the issuer's public key and current time.
+
+use std::marker::PhantomData;
 
 use iroh::PublicKey;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::capability::Capability;
+use crate::Cap;
 use crate::constants::MAX_TOKEN_SIZE;
 use crate::error::AuthError;
 
@@ -22,56 +21,61 @@ pub enum Audience {
 
 /// A capability token granting specific permissions.
 ///
-/// # Structure
-///
-/// - `version`: Protocol version for future compatibility
-/// - `issuer`: Ed25519 public key that signed this token
-/// - `audience`: Who can use this token
-/// - `capabilities`: What operations are allowed
-/// - `issued_at/expires_at`: Validity window (Unix seconds)
-/// - `nonce`: Optional unique identifier for revocation
-/// - `proof`: Hash of parent token (for delegation chains)
-/// - `delegation_depth`: How many levels deep in the delegation chain (0 = root)
-/// - `signature`: Ed25519 signature over all above fields
-///
-/// # Tiger Style
-///
-/// - Fixed size nonces (16 bytes)
-/// - Fixed size proof hashes (32 bytes)
-/// - Fixed size signatures (64 bytes)
-/// - Bounded delegation depth (max 8 levels)
+/// Generic over the capability type `C`. The token handles signing,
+/// encoding, and hash computation. The capability semantics (what
+/// operations are authorized, what delegation subsets are valid)
+/// are defined by the `Cap` implementation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CapabilityToken {
-    /// Version for future compatibility.
+#[serde(bound = "C: Cap")]
+pub struct CapabilityToken<C: Cap> {
     pub version: u8,
-    /// Who issued (signed) this token.
     #[serde(with = "public_key_serde")]
     pub issuer: PublicKey,
-    /// Who can use this token.
     pub audience: Audience,
-    /// What operations are allowed.
-    pub capabilities: Vec<Capability>,
-    /// Unix timestamp when token was issued.
+    pub capabilities: Vec<C>,
     pub issued_at: u64,
-    /// Unix timestamp when token expires.
     pub expires_at: u64,
-    /// Optional nonce for uniqueness (enables revocation).
     pub nonce: Option<[u8; 16]>,
-    /// Hash of parent token (for delegation chain verification).
     pub proof: Option<[u8; 32]>,
-    /// Delegation depth in the chain (0 = root token, 1+ = delegated).
-    /// Used to enforce MAX_DELEGATION_DEPTH limit.
     #[serde(default)]
     pub delegation_depth: u8,
-    /// Ed25519 signature over all above fields.
     #[serde(with = "signature_serde")]
     pub signature: [u8; 64],
+    #[serde(skip)]
+    _marker: PhantomData<C>,
 }
 
-impl CapabilityToken {
-    /// Encode token to bytes for transmission.
-    ///
-    /// Uses postcard for compact binary serialization.
+impl<C: Cap> CapabilityToken<C> {
+    /// Create a new token (used by the builder).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        version: u8,
+        issuer: PublicKey,
+        audience: Audience,
+        capabilities: Vec<C>,
+        issued_at: u64,
+        expires_at: u64,
+        nonce: Option<[u8; 16]>,
+        proof: Option<[u8; 32]>,
+        delegation_depth: u8,
+        signature: [u8; 64],
+    ) -> Self {
+        Self {
+            version,
+            issuer,
+            audience,
+            capabilities,
+            issued_at,
+            expires_at,
+            nonce,
+            proof,
+            delegation_depth,
+            signature,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Encode token to bytes.
     pub fn encode(&self) -> Result<Vec<u8>, AuthError> {
         let bytes = postcard::to_allocvec(self).map_err(|e| AuthError::EncodingError(e.to_string()))?;
         if bytes.len() > MAX_TOKEN_SIZE as usize {
@@ -107,18 +111,9 @@ impl CapabilityToken {
         Self::decode(&bytes)
     }
 
-    /// Compute hash of this token (for revocation and proof chains).
-    ///
-    /// Uses BLAKE3 for fast, secure hashing.
-    ///
-    /// # Tiger Style
-    ///
-    /// Returns `Result` instead of silently returning zero bytes on failure.
-    /// A zero hash would cause different tokens to collide in revocation
-    /// lookups — a security-critical invariant violation.
+    /// Compute BLAKE3 hash of this token.
     pub fn hash(&self) -> Result<[u8; 32], AuthError> {
         let bytes = self.encode()?;
-        // Tiger Style: assert the encoded bytes are non-empty before hashing
         assert!(!bytes.is_empty());
         Ok(*blake3::hash(&bytes).as_bytes())
     }

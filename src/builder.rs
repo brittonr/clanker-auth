@@ -1,6 +1,4 @@
 //! Token builder for creating capability tokens.
-//!
-//! Provides a fluent API for constructing tokens with proper signing.
 
 use std::time::Duration;
 
@@ -8,7 +6,7 @@ use iroh::PublicKey;
 use iroh::SecretKey;
 use rand::RngCore;
 
-use crate::capability::Capability;
+use crate::Cap;
 use crate::constants::MAX_CAPABILITIES_PER_TOKEN;
 use crate::constants::MAX_DELEGATION_DEPTH;
 use crate::error::AuthError;
@@ -17,43 +15,29 @@ use crate::token::CapabilityToken;
 use crate::utils::current_time_secs;
 
 /// Builder for creating capability tokens.
-///
-/// # Example
-///
-/// ```rust,ignore
-/// let token = TokenBuilder::new(secret_key)
-///     .for_key(client_public_key)
-///     .with_capability(Capability::Prompt)
-///     .with_lifetime(Duration::from_secs(3600))
-///     .build()?;
-/// ```
-pub struct TokenBuilder {
+pub struct TokenBuilder<C: Cap> {
     issuer_key: SecretKey,
     audience: Audience,
-    capabilities: Vec<Capability>,
+    capabilities: Vec<C>,
     lifetime: Duration,
     nonce: Option<[u8; 16]>,
-    parent: Option<CapabilityToken>,
+    parent: Option<CapabilityToken<C>>,
 }
 
-impl TokenBuilder {
+impl<C: Cap> TokenBuilder<C> {
     /// Create a new token builder.
-    ///
-    /// # Arguments
-    ///
-    /// * `issuer_key` - The secret key that will sign the token
     pub fn new(issuer_key: SecretKey) -> Self {
         Self {
             issuer_key,
             audience: Audience::Bearer,
             capabilities: Vec::new(),
-            lifetime: Duration::from_secs(3600), // 1 hour default
+            lifetime: Duration::from_secs(3600),
             nonce: None,
             parent: None,
         }
     }
 
-    /// Set the audience (who can use this token).
+    /// Set the audience.
     pub fn for_audience(mut self, audience: Audience) -> Self {
         self.audience = audience;
         self
@@ -66,13 +50,13 @@ impl TokenBuilder {
     }
 
     /// Add a capability.
-    pub fn with_capability(mut self, cap: Capability) -> Self {
+    pub fn with_capability(mut self, cap: C) -> Self {
         self.capabilities.push(cap);
         self
     }
 
     /// Add multiple capabilities.
-    pub fn with_capabilities(mut self, caps: impl IntoIterator<Item = Capability>) -> Self {
+    pub fn with_capabilities(mut self, caps: impl IntoIterator<Item = C>) -> Self {
         self.capabilities.extend(caps);
         self
     }
@@ -83,7 +67,7 @@ impl TokenBuilder {
         self
     }
 
-    /// Set a specific nonce for uniqueness (enables revocation).
+    /// Set a specific nonce.
     pub fn with_nonce(mut self, nonce: [u8; 16]) -> Self {
         self.nonce = Some(nonce);
         self
@@ -97,26 +81,14 @@ impl TokenBuilder {
         self
     }
 
-    /// Delegate from a parent token (attenuated delegation).
-    ///
-    /// The new token can only have capabilities that are subsets
-    /// of the parent token's capabilities.
-    pub fn delegated_from(mut self, parent: CapabilityToken) -> Self {
+    /// Delegate from a parent token.
+    pub fn delegated_from(mut self, parent: CapabilityToken<C>) -> Self {
         self.parent = Some(parent);
         self
     }
 
     /// Build and sign the token.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if:
-    /// - Too many capabilities
-    /// - Delegation chain too deep
-    /// - Capability escalation attempted
-    /// - Parent doesn't allow delegation
-    pub fn build(self) -> Result<CapabilityToken, AuthError> {
-        // Validate capability count
+    pub fn build(self) -> Result<CapabilityToken<C>, AuthError> {
         if self.capabilities.len() > MAX_CAPABILITIES_PER_TOKEN as usize {
             return Err(AuthError::TooManyCapabilities {
                 count: self.capabilities.len() as u32,
@@ -124,9 +96,7 @@ impl TokenBuilder {
             });
         }
 
-        // Calculate delegation depth (0 for root tokens)
         let delegation_depth = if let Some(ref parent) = self.parent {
-            // Child's depth is parent's depth + 1
             let new_depth = parent.delegation_depth.saturating_add(1);
             if new_depth > MAX_DELEGATION_DEPTH {
                 return Err(AuthError::DelegationTooDeep {
@@ -135,7 +105,6 @@ impl TokenBuilder {
                 });
             }
 
-            // Validate attenuation: child capabilities must be subset of parent
             for cap in &self.capabilities {
                 if !parent.capabilities.iter().any(|p| p.contains(cap)) {
                     return Err(AuthError::CapabilityEscalation {
@@ -144,33 +113,30 @@ impl TokenBuilder {
                 }
             }
 
-            // Parent must have Delegate capability
-            if !parent.capabilities.contains(&Capability::Delegate) {
+            if !parent.capabilities.iter().any(Cap::is_delegate) {
                 return Err(AuthError::DelegationNotAllowed);
             }
 
             new_depth
         } else {
-            0 // Root token has depth 0
+            0
         };
 
         let now = current_time_secs();
 
-        // Create token without signature first
-        let mut token = CapabilityToken {
-            version: 1,
-            issuer: self.issuer_key.public(),
-            audience: self.audience,
-            capabilities: self.capabilities,
-            issued_at: now,
-            expires_at: now + self.lifetime.as_secs(),
-            nonce: self.nonce,
-            proof: self.parent.as_ref().map(|p| p.hash()).transpose()?,
+        let mut token = CapabilityToken::new(
+            1,
+            self.issuer_key.public(),
+            self.audience,
+            self.capabilities,
+            now,
+            now + self.lifetime.as_secs(),
+            self.nonce,
+            self.parent.as_ref().map(|p| p.hash()).transpose()?,
             delegation_depth,
-            signature: [0u8; 64], // Placeholder
-        };
+            [0u8; 64],
+        );
 
-        // Sign the token
         let sign_bytes = bytes_to_sign(&token);
         let signature = self.issuer_key.sign(&sign_bytes);
         token.signature = signature.to_bytes();
@@ -179,83 +145,15 @@ impl TokenBuilder {
     }
 }
 
-/// Generate a root capability token with full clankers agent access.
-///
-/// This creates a token with:
-/// - `Prompt` - send prompts to the agent
-/// - `ToolUse { tool_pattern: "*" }` - use any tool
-/// - `ShellExecute { command_pattern: "*", working_dir: None }` - execute any shell command
-/// - `FileAccess { prefix: "/", read_only: false }` - read/write any file
-/// - `BotCommand { command_pattern: "*" }` - use any bot command
-/// - `SessionManage` - manage sessions
-/// - `ModelSwitch` - switch models
-/// - `Delegate` - create child tokens
-///
-/// Use this during system bootstrap to create the initial admin token.
-///
-/// # Arguments
-///
-/// * `secret_key` - The Ed25519 key that will sign the token (becomes trusted root)
-/// * `lifetime` - How long the token should be valid
-///
-/// # Example
-///
-/// ```rust,ignore
-/// use clankers_auth::generate_root_token;
-/// use std::time::Duration;
-///
-/// let root_token = generate_root_token(&secret_key, Duration::from_secs(86400 * 365))?;
-/// println!("Root token: {}", root_token.to_base64()?);
-/// ```
-pub fn generate_root_token(secret_key: &SecretKey, lifetime: Duration) -> Result<CapabilityToken, AuthError> {
-    TokenBuilder::new(secret_key.clone())
-        .with_capability(Capability::Prompt)
-        .with_capability(Capability::ToolUse {
-            tool_pattern: "*".into(),
-        })
-        .with_capability(Capability::ShellExecute {
-            command_pattern: "*".into(),
-            working_dir: None,
-        })
-        .with_capability(Capability::FileAccess {
-            prefix: "/".into(),
-            read_only: false,
-        })
-        .with_capability(Capability::BotCommand {
-            command_pattern: "*".into(),
-        })
-        .with_capability(Capability::SessionManage)
-        .with_capability(Capability::ModelSwitch)
-        .with_capability(Capability::Delegate)
-        .with_lifetime(lifetime)
-        .with_random_nonce()
-        .build()
-}
-
 /// Compute bytes to sign for a token.
 ///
 /// Signs everything except the signature field itself.
-///
-/// # Tiger Style
-///
-/// Serialization failures are fatal — silently skipping audience or
-/// capabilities would let two tokens with different permissions produce
-/// identical signing bytes, breaking signature security.
-///
-/// # Panics
-///
-/// Panics if audience or capabilities cannot be serialized. This is a
-/// programmer error — all valid `Audience` and `Capability` values
-/// must be serializable.
-pub(crate) fn bytes_to_sign(token: &CapabilityToken) -> Vec<u8> {
+pub fn bytes_to_sign<C: Cap>(token: &CapabilityToken<C>) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(256);
 
     bytes.push(token.version);
     bytes.extend_from_slice(token.issuer.as_bytes());
 
-    // Tiger Style: serialization failures are fatal, not silently ignored.
-    // Skipping these fields would cause different tokens to produce
-    // identical signing bytes — a catastrophic security violation.
     let audience_bytes = postcard::to_allocvec(&token.audience).expect("audience must be serializable");
     bytes.extend_from_slice(&audience_bytes);
 
@@ -272,11 +170,8 @@ pub(crate) fn bytes_to_sign(token: &CapabilityToken) -> Vec<u8> {
         bytes.extend_from_slice(&proof);
     }
 
-    // Include delegation_depth to prevent tampering
     bytes.push(token.delegation_depth);
 
-    // Tiger Style: assert signing bytes always include at least version +
-    // issuer (33 bytes) + audience + timestamps (16 bytes) + depth (1 byte)
     assert!(bytes.len() > 33 + 16);
 
     bytes
