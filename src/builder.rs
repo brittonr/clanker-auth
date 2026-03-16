@@ -97,6 +97,7 @@ impl<C: Cap> TokenBuilder<C> {
         }
 
         let delegation_depth = if let Some(ref parent) = self.parent {
+            // r[impl auth.build.depth-bound]
             let new_depth = parent.delegation_depth.saturating_add(1);
             if new_depth > MAX_DELEGATION_DEPTH {
                 return Err(AuthError::DelegationTooDeep {
@@ -105,6 +106,8 @@ impl<C: Cap> TokenBuilder<C> {
                 });
             }
 
+            // r[impl auth.build.no-escalation]
+            // r[impl auth.delegation.transitivity]
             for cap in &self.capabilities {
                 if !parent.capabilities.iter().any(|p| p.contains(cap)) {
                     return Err(AuthError::CapabilityEscalation {
@@ -113,6 +116,7 @@ impl<C: Cap> TokenBuilder<C> {
                 }
             }
 
+            // r[impl auth.build.delegate-required]
             if !parent.capabilities.iter().any(Cap::is_delegate) {
                 return Err(AuthError::DelegationNotAllowed);
             }

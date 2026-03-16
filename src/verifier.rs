@@ -113,6 +113,7 @@ impl<C: Cap> TokenVerifier<C> {
             });
         }
 
+        // r[impl auth.verify.audience]
         // Audience (leaf token only)
         if chain_depth == 0 {
             match &token.audience {
@@ -132,6 +133,7 @@ impl<C: Cap> TokenVerifier<C> {
             }
         }
 
+        // r[impl auth.verify.revocation]
         // Revocation
         let hash = token.hash()?;
         let revoked_guard = self.revoked.read().map_err(|_| AuthError::InternalError {
@@ -142,6 +144,8 @@ impl<C: Cap> TokenVerifier<C> {
         }
         drop(revoked_guard);
 
+        // r[impl auth.verify.chain-complete]
+        // r[impl auth.delegation.transitivity]
         // Trusted roots + delegation chain
         if !self.trusted_roots.is_empty() {
             if let Some(parent_hash) = token.proof {

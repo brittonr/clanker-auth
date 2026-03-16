@@ -131,6 +131,7 @@ fn admin_authorizes_everything() {
     verifier.authorize(&token, &TestOp::Write, None).unwrap();
 }
 
+// r[verify auth.verify.revocation]
 #[test]
 fn revoked_token_rejected() {
     let key = iroh::SecretKey::from([7u8; 32]);
@@ -147,6 +148,7 @@ fn revoked_token_rejected() {
     assert!(matches!(verifier.verify(&token, None), Err(AuthError::TokenRevoked)));
 }
 
+// r[verify auth.delegation.transitivity]
 #[test]
 fn delegation_two_level() {
     let root_key = iroh::SecretKey::from([8u8; 32]);
@@ -173,6 +175,7 @@ fn delegation_two_level() {
     verifier.authorize(&child_token, &TestOp::Read, None).unwrap();
 }
 
+// r[verify auth.delegation.transitivity]
 #[test]
 fn delegation_three_level() {
     let root_key = iroh::SecretKey::from([10u8; 32]);
@@ -207,6 +210,7 @@ fn delegation_three_level() {
     verifier.verify(&leaf, None).unwrap();
 }
 
+// r[verify auth.build.no-escalation]
 #[test]
 fn escalation_prevented() {
     let root_key = iroh::SecretKey::from([13u8; 32]);
@@ -226,6 +230,7 @@ fn escalation_prevented() {
     assert!(matches!(result, Err(AuthError::CapabilityEscalation { .. })));
 }
 
+// r[verify auth.build.delegate-required]
 #[test]
 fn delegation_without_delegate_cap_rejected() {
     let root_key = iroh::SecretKey::from([15u8; 32]);
@@ -244,6 +249,7 @@ fn delegation_without_delegate_cap_rejected() {
     assert!(matches!(result, Err(AuthError::DelegationNotAllowed)));
 }
 
+// r[verify auth.verify.audience]
 #[test]
 fn audience_enforcement() {
     let key = iroh::SecretKey::from([17u8; 32]);
@@ -296,6 +302,7 @@ fn trusted_root_enforcement() {
     assert!(matches!(verifier.verify(&untrusted_token, None), Err(AuthError::UntrustedRoot)));
 }
 
+// r[verify auth.verify.chain-complete]
 #[test]
 fn verify_with_chain() {
     let root_key = iroh::SecretKey::from([22u8; 32]);
@@ -358,6 +365,7 @@ fn credential_base64_roundtrip() {
     assert_eq!(decoded.token.capabilities, vec![TestCap::Write]);
 }
 
+// r[verify auth.credential.self-contained]
 #[test]
 fn credential_two_level_delegation() {
     let root_sk = SecretKey::from([32u8; 32]);
@@ -389,6 +397,7 @@ fn credential_two_level_delegation() {
     assert!(child_cred.verify(&[root_pk], Some(&presenter_pk)).is_ok());
 }
 
+// r[verify auth.credential.self-contained]
 #[test]
 fn credential_three_level_delegation() {
     let root_sk = SecretKey::from([35u8; 32]);
@@ -432,6 +441,7 @@ fn credential_three_level_delegation() {
     assert!(leaf_cred.verify(&[root_pk], Some(&presenter_pk)).is_ok());
 }
 
+// r[verify auth.verify.chain-complete]
 #[test]
 fn credential_broken_chain_rejected() {
     let root_sk = SecretKey::from([39u8; 32]);
@@ -471,6 +481,7 @@ fn credential_broken_chain_rejected() {
     assert!(broken_cred.verify(&[root_pk], None).is_err());
 }
 
+// r[verify auth.build.depth-bound]
 #[test]
 fn credential_max_depth_enforced() {
     let keys: Vec<SecretKey> = (0..=(MAX_DELEGATION_DEPTH + 2))
@@ -518,6 +529,7 @@ fn credential_max_depth_enforced() {
     assert!(matches!(result, Err(AuthError::DelegationTooDeep { .. })));
 }
 
+// r[verify auth.build.no-escalation]
 #[test]
 fn credential_escalation_rejected() {
     let root_sk = SecretKey::from([60u8; 32]);

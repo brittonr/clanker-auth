@@ -52,6 +52,7 @@ impl<C: Cap> Credential<C> {
         }
     }
 
+    // r[impl auth.credential.self-contained]
     /// Verify the credential's token and full delegation chain.
     ///
     /// Walks from leaf to root, checking signatures, expiry, and
